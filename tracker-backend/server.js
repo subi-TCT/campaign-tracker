@@ -229,6 +229,7 @@ const initPostgresDB = async () => {
         password_hash TEXT NOT NULL,
         role TEXT NOT NULL DEFAULT 'volunteer',
         volunteer_name TEXT DEFAULT '',
+        email TEXT UNIQUE DEFAULT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
@@ -307,6 +308,13 @@ const initPostgresDB = async () => {
       } catch (colErr) {
         console.warn(`[PostgreSQL Migration Note] ${colSql}:`, colErr.message);
       }
+    }
+
+    try {
+      await pgPool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT UNIQUE");
+      await initDefaultAdminUser();
+    } catch (uErr) {
+      console.warn('[PostgreSQL Migration Note] users email column:', uErr.message);
     }
 
     try {
@@ -536,6 +544,7 @@ const initSqliteDB = () => {
           password_hash TEXT NOT NULL,
           role TEXT NOT NULL DEFAULT 'volunteer',
           volunteer_name TEXT DEFAULT '',
+          email TEXT UNIQUE DEFAULT NULL,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )`, (err) => {
           if (err) console.error("Error creating SQLite users table:", err.message);
@@ -600,6 +609,17 @@ const initSqliteDB = () => {
           if (alterErr && !alterErr.message.includes("duplicate column name") && !alterErr.message.includes("duplicate column")) {
             console.error("Migration error adding birthday_sent_year:", alterErr.message);
           }
+        });
+        db.run("ALTER TABLE users ADD COLUMN email TEXT DEFAULT NULL", (alterErr) => {
+          if (alterErr && !alterErr.message.includes("duplicate column name") && !alterErr.message.includes("duplicate column")) {
+            console.error("Migration error adding email to users:", alterErr.message);
+          }
+          db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email)", (idxErr) => {
+            if (idxErr && !idxErr.message.includes("already exists")) {
+              console.warn("Index idx_users_email note:", idxErr.message);
+            }
+            initDefaultAdminUser().catch(err => console.log('[Startup Admin User Note]:', err.message));
+          });
         });
         db.run(`CREATE TABLE IF NOT EXISTS incoming_sms (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -689,31 +709,53 @@ if (isPostgres) {
 // AUTHENTICATION & ACCESS CONTROL (RBAC)
 // ==========================================
 
-// Helper: Auto-initialize default admin account if users table is empty
+// Helper: Auto-initialize default admin account if users table is empty and apply schema migrations
 const initDefaultAdminUser = async () => {
   try {
+    // 1. Schema migration: Ensure 'email' column exists in users table
+    try {
+      if (isPostgres) {
+        await pgPool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT UNIQUE");
+      } else {
+        await run("ALTER TABLE users ADD COLUMN email TEXT DEFAULT NULL");
+        await run("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email)");
+      }
+      console.log('[Migration] Added email column to users table.');
+    } catch (migErr) {
+      if (!migErr.message.includes('duplicate column') && !migErr.message.includes('already exists')) {
+        console.warn('[Migration Note] Users email column migration:', migErr.message);
+      }
+    }
+
+    // 2. Ensure 'admin' user is linked to default Google Email: subipjacob@gmail.com
+    try {
+      const defaultAdminEmail = 'subipjacob@gmail.com';
+      await run("UPDATE users SET email = ? WHERE LOWER(username) = 'admin' AND (email IS NULL OR email = '')", [defaultAdminEmail]);
+    } catch (linkErr) {
+      console.warn('[Auth Setup Note] Admin email linking:', linkErr.message);
+    }
+
     const existingUsers = await query("SELECT id FROM users LIMIT 1");
     if (!existingUsers || existingUsers.length === 0) {
       console.log('No users found in database. Initializing default admin account...');
       const defaultUsername = 'admin';
       const defaultPassword = process.env.ADMIN_PASSWORD || 'admin123';
+      const defaultAdminEmail = 'subipjacob@gmail.com';
       const salt = await bcrypt.genSalt(10);
       const hash = await bcrypt.hash(defaultPassword, salt);
-      await run("INSERT INTO users (username, password_hash, role, volunteer_name) VALUES (?, ?, ?, ?)", [
+      await run("INSERT INTO users (username, password_hash, role, volunteer_name, email) VALUES (?, ?, ?, ?, ?)", [
         defaultUsername,
         hash,
         'admin',
-        'Campaign Manager'
+        'Campaign Manager',
+        defaultAdminEmail
       ]);
-      console.log(`[Auth Setup] Default admin initialized: username="${defaultUsername}", password="${defaultPassword}"`);
+      console.log(`[Auth Setup] Default admin initialized: username="${defaultUsername}", password="${defaultPassword}", email="${defaultAdminEmail}"`);
     }
   } catch (err) {
     console.warn('[Auth Setup Note] User table check:', err.message);
   }
 };
-
-// Immediately invoke default admin user verification
-initDefaultAdminUser().catch(err => console.log('[Startup Admin User Note]:', err.message));
 
 // Middleware: Authenticate JWT Token from Authorization: Bearer <token>
 const authenticateToken = (req, res, next) => {
@@ -741,30 +783,118 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
-// POST /api/auth/login
-app.post('/api/auth/login', async (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password are required' });
+// GET /api/auth/config (Public)
+app.get('/api/auth/config', (req, res) => {
+  res.json({
+    googleClientId: process.env.GOOGLE_CLIENT_ID || '',
+    googleAuthEnabled: !!process.env.GOOGLE_CLIENT_ID
+  });
+});
+
+// POST /api/auth/google (Public)
+// Verifies Google Identity Services ID Token and authenticates the user
+app.post('/api/auth/google', async (req, res) => {
+  const { credential } = req.body;
+  if (!credential) {
+    return res.status(400).json({ error: 'Google credential token is required' });
   }
 
   try {
-    const rows = await query("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", [username.trim()]);
+    // Verify credential token with Google's public tokeninfo endpoint
+    const googleRes = await axios.get(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
+    const googleData = googleRes.data;
+
+    if (!googleData || !googleData.email) {
+      return res.status(400).json({ error: 'Invalid Google credential token' });
+    }
+
+    // Verify audience if GOOGLE_CLIENT_ID is configured
+    if (process.env.GOOGLE_CLIENT_ID && googleData.aud !== process.env.GOOGLE_CLIENT_ID) {
+      return res.status(401).json({ error: 'Google token audience mismatch' });
+    }
+
+    // Ensure email is verified by Google
+    if (googleData.email_verified !== 'true' && googleData.email_verified !== true) {
+      return res.status(403).json({ error: 'Google email address is not verified' });
+    }
+
+    const googleEmail = googleData.email.trim().toLowerCase();
+
+    // Look up user by email or username
+    const rows = await query(
+      "SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?",
+      [googleEmail, googleEmail]
+    );
+
     if (!rows || rows.length === 0) {
-      return res.status(401).json({ error: 'Invalid username or password' });
+      return res.status(403).json({
+        error: `Access denied. The Google account "${googleEmail}" is not authorized for this campaign. Please contact the administrator.`
+      });
     }
 
     const user = rows[0];
-    const validPassword = await bcrypt.compare(password, user.password_hash);
-    if (!validPassword) {
-      return res.status(401).json({ error: 'Invalid username or password' });
+
+    // If user matched by username but email was not set, auto-link it
+    if (!user.email) {
+      try {
+        await run("UPDATE users SET email = ? WHERE id = ?", [googleEmail, user.id]);
+        user.email = googleEmail;
+      } catch (e) {
+        console.warn('[Google Auth Note] Auto-link email:', e.message);
+      }
     }
 
     const tokenPayload = {
       id: user.id,
       username: user.username,
       role: user.role,
-      volunteer_name: user.volunteer_name || ''
+      volunteer_name: user.volunteer_name || '',
+      email: user.email || googleEmail
+    };
+
+    const token = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
+
+    res.json({
+      success: true,
+      token,
+      user: tokenPayload
+    });
+  } catch (err) {
+    console.error('Google Auth Error:', err.response?.data || err.message);
+    const detail = err.response?.data?.error_description || err.message;
+    res.status(401).json({ error: `Google authentication failed: ${detail}` });
+  }
+});
+
+// POST /api/auth/login
+app.post('/api/auth/login', async (req, res) => {
+  const { username, password } = req.body;
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username/Email and password are required' });
+  }
+
+  try {
+    const cleanIdentifier = username.trim().toLowerCase();
+    const rows = await query(
+      "SELECT * FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
+      [cleanIdentifier, cleanIdentifier]
+    );
+    if (!rows || rows.length === 0) {
+      return res.status(401).json({ error: 'Invalid username/email or password' });
+    }
+
+    const user = rows[0];
+    const validPassword = await bcrypt.compare(password, user.password_hash);
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Invalid username/email or password' });
+    }
+
+    const tokenPayload = {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      volunteer_name: user.volunteer_name || '',
+      email: user.email || ''
     };
 
     const token = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
@@ -783,7 +913,7 @@ app.post('/api/auth/login', async (req, res) => {
 // GET /api/auth/me
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
-    const rows = await query("SELECT id, username, role, volunteer_name, created_at FROM users WHERE id = ?", [req.user.id]);
+    const rows = await query("SELECT id, username, role, volunteer_name, email, created_at FROM users WHERE id = ?", [req.user.id]);
     if (!rows || rows.length === 0) {
       return res.status(404).json({ error: 'User not found' });
     }
@@ -829,7 +959,7 @@ app.post('/api/auth/change-password', authenticateToken, async (req, res) => {
 // GET /api/users (Admin only)
 app.get('/api/users', authenticateToken, requireAdmin, async (req, res) => {
   try {
-    const users = await query("SELECT id, username, role, volunteer_name, created_at FROM users ORDER BY username ASC");
+    const users = await query("SELECT id, username, role, volunteer_name, email, created_at FROM users ORDER BY username ASC");
     res.json(users);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch users' });
@@ -838,7 +968,7 @@ app.get('/api/users', authenticateToken, requireAdmin, async (req, res) => {
 
 // POST /api/users (Admin only)
 app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
-  const { username, password, role = 'volunteer', volunteer_name = '' } = req.body;
+  const { username, password, role = 'volunteer', volunteer_name = '', email = '' } = req.body;
   if (!username || !password) {
     return res.status(400).json({ error: 'Username and password are required' });
   }
@@ -847,25 +977,84 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
   }
 
   const cleanUsername = username.trim().toLowerCase();
+  const cleanEmail = email && email.trim() ? email.trim().toLowerCase() : null;
+
   try {
     const match = await query("SELECT id FROM users WHERE LOWER(username) = ?", [cleanUsername]);
     if (match.length > 0) {
       return res.status(400).json({ error: 'Username already exists' });
     }
 
+    if (cleanEmail) {
+      const emailMatch = await query("SELECT id FROM users WHERE LOWER(email) = ?", [cleanEmail]);
+      if (emailMatch.length > 0) {
+        return res.status(400).json({ error: 'This Google Email is already assigned to another user.' });
+      }
+    }
+
     const salt = await bcrypt.genSalt(10);
     const hash = await bcrypt.hash(password, salt);
-    await run("INSERT INTO users (username, password_hash, role, volunteer_name) VALUES (?, ?, ?, ?)", [
+    await run("INSERT INTO users (username, password_hash, role, volunteer_name, email) VALUES (?, ?, ?, ?, ?)", [
       cleanUsername,
       hash,
       role,
-      volunteer_name.trim()
+      volunteer_name.trim(),
+      cleanEmail
     ]);
 
-    res.status(201).json({ success: true, username: cleanUsername, role, volunteer_name: volunteer_name.trim() });
+    res.status(201).json({ success: true, username: cleanUsername, role, volunteer_name: volunteer_name.trim(), email: cleanEmail });
   } catch (err) {
     console.error('Error creating user:', err);
     res.status(500).json({ error: 'Failed to create user' });
+  }
+});
+
+// PUT /api/users/:id (Admin only - Update user, role, volunteer link, or Google email)
+app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  const { role, volunteer_name, email, password } = req.body;
+
+  try {
+    const existing = await query("SELECT * FROM users WHERE id = ?", [id]);
+    if (!existing || existing.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const cleanEmail = email !== undefined ? (email && email.trim() ? email.trim().toLowerCase() : null) : existing[0].email;
+
+    if (cleanEmail) {
+      const emailCheck = await query("SELECT id FROM users WHERE LOWER(email) = ? AND id != ?", [cleanEmail, id]);
+      if (emailCheck.length > 0) {
+        return res.status(400).json({ error: 'This Google Email is already linked to another account.' });
+      }
+    }
+
+    const newRole = role || existing[0].role;
+    const newVolunteerName = volunteer_name !== undefined ? volunteer_name.trim() : existing[0].volunteer_name;
+
+    if (password && password.trim().length >= 6) {
+      const salt = await bcrypt.genSalt(10);
+      const hash = await bcrypt.hash(password.trim(), salt);
+      await run("UPDATE users SET role = ?, volunteer_name = ?, email = ?, password_hash = ? WHERE id = ?", [
+        newRole,
+        newVolunteerName,
+        cleanEmail,
+        hash,
+        id
+      ]);
+    } else {
+      await run("UPDATE users SET role = ?, volunteer_name = ?, email = ? WHERE id = ?", [
+        newRole,
+        newVolunteerName,
+        cleanEmail,
+        id
+      ]);
+    }
+
+    res.json({ success: true, id: parseInt(id, 10), role: newRole, volunteer_name: newVolunteerName, email: cleanEmail });
+  } catch (err) {
+    console.error('Error updating user:', err);
+    res.status(500).json({ error: 'Failed to update user' });
   }
 });
 
@@ -2326,8 +2515,17 @@ app.post('/api/photos/bulk-upload', authenticateToken, requireAdmin, async (req,
 // AUTOMATED BIRTHDAY EMAIL SERVICE & APIS
 // ==========================================
 
+// Helper: Check if SMTP is enabled
+const isSmtpEnabled = () => {
+  return process.env.SMTP_ENABLED !== 'false';
+};
+
 // Helper: Get SMTP Transporter
 const getEmailTransporter = () => {
+  if (!isSmtpEnabled()) {
+    return null;
+  }
+
   const host = process.env.SMTP_HOST || 'smtp.gmail.com';
   const port = parseInt(process.env.SMTP_PORT || '587', 10);
   const user = process.env.SMTP_USER || '';
@@ -2733,6 +2931,10 @@ app.get('/api/birthdays/by-month/:month', authenticateToken, async (req, res) =>
 
 // Helper: Send single birthday email
 const sendBirthdayEmailToContact = async (contact) => {
+  if (!isSmtpEnabled()) {
+    throw new Error('SMTP email delivery is currently turned OFF. Please turn ON SMTP in Greeting Service settings to send emails.');
+  }
+
   const transporter = getEmailTransporter();
   if (!transporter) {
     throw new Error('SMTP credentials are not configured. Please set SMTP_USER and SMTP_PASS.');
@@ -2763,6 +2965,11 @@ const sendBirthdayEmailToContact = async (contact) => {
 
 // POST send birthday emails to all pending celebrants today
 const autoSendTodayBirthdays = async () => {
+  if (!isSmtpEnabled()) {
+    console.log('[Birthday Engine] SMTP is turned OFF. Skipping auto-dispatch.');
+    return { skipped: true, reason: 'SMTP is turned OFF' };
+  }
+
   const transporter = getEmailTransporter();
   if (!transporter) {
     console.log('[Birthday Engine] SMTP not configured. Skipping auto-dispatch.');
@@ -2829,6 +3036,10 @@ app.post('/api/birthdays/test-email', authenticateToken, requireAdmin, async (re
     return res.status(400).json({ error: 'A valid testEmail address is required.' });
   }
 
+  if (!isSmtpEnabled()) {
+    return res.status(400).json({ error: 'SMTP email delivery is currently turned OFF. Please turn ON SMTP in settings to send test emails.' });
+  }
+
   try {
     const transporter = getEmailTransporter();
     if (!transporter) {
@@ -2865,6 +3076,7 @@ app.get('/api/email/settings', authenticateToken, requireAdmin, (req, res) => {
   const isConfigured = !!(process.env.SMTP_USER && process.env.SMTP_PASS);
   res.json({
     isConfigured,
+    isEnabled: isSmtpEnabled(),
     hasPassword: !!process.env.SMTP_PASS,
     host: process.env.SMTP_HOST || 'smtp.gmail.com',
     port: process.env.SMTP_PORT || '587',
@@ -2874,9 +3086,39 @@ app.get('/api/email/settings', authenticateToken, requireAdmin, (req, res) => {
   });
 });
 
+// POST toggle email / SMTP enabled state (fast toggle)
+app.post('/api/email/toggle', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    const { enabled } = req.body;
+    const newState = enabled === true || enabled === 'true';
+    const envPath = path.join(__dirname, '.env');
+    let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+
+    const key = 'SMTP_ENABLED';
+    const val = String(newState);
+    const regex = new RegExp(`^${key}=.*$`, 'm');
+    if (regex.test(envContent)) {
+      envContent = envContent.replace(regex, `${key}=${val}`);
+    } else {
+      envContent += `\n${key}=${val}`;
+    }
+    process.env[key] = val;
+
+    fs.writeFileSync(envPath, envContent.trim() + '\n', 'utf8');
+    res.json({
+      success: true,
+      isEnabled: newState,
+      isConfigured: !!(process.env.SMTP_USER && process.env.SMTP_PASS)
+    });
+  } catch (err) {
+    console.error('Error toggling SMTP state:', err);
+    res.status(500).json({ error: 'Failed to update SMTP state' });
+  }
+});
+
 // POST update email / SMTP settings in .env
 app.post('/api/email/settings', authenticateToken, requireAdmin, (req, res) => {
-  const { host, port, user, pass, from, bcc } = req.body;
+  const { host, port, user, pass, from, bcc, enabled } = req.body;
   try {
     const envPath = path.join(__dirname, '.env');
     let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
@@ -2898,11 +3140,13 @@ app.post('/api/email/settings', authenticateToken, requireAdmin, (req, res) => {
     if (pass !== undefined && pass.trim()) updateOrAdd('SMTP_PASS', pass.trim());
     if (from !== undefined) updateOrAdd('SMTP_FROM', from.trim());
     if (bcc !== undefined) updateOrAdd('SMTP_BCC', bcc.trim());
+    if (enabled !== undefined) updateOrAdd('SMTP_ENABLED', String(enabled === true || enabled === 'true'));
 
     fs.writeFileSync(envPath, envContent.trim() + '\n', 'utf8');
     res.json({
       success: true,
       isConfigured: !!(process.env.SMTP_USER && process.env.SMTP_PASS),
+      isEnabled: isSmtpEnabled(),
       hasPassword: !!process.env.SMTP_PASS,
       bcc: process.env.SMTP_BCC || ''
     });

@@ -79,6 +79,8 @@ export default function BirthdayCelebrantsHub({
   const [fromInput, setFromInput] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState({ type: '', text: '' });
+  const [togglingSmtp, setTogglingSmtp] = useState(false);
+  const isSmtpOn = !!(emailSettings?.isConfigured && emailSettings?.isEnabled !== false);
 
   // Initial load
   useEffect(() => {
@@ -227,6 +229,46 @@ export default function BirthdayCelebrantsHub({
     }
   };
 
+  // Fast Toggle SMTP service ON / OFF
+  const handleToggleSmtp = async () => {
+    if (!emailSettings?.isConfigured) {
+      alert('Please configure your SMTP Username and Password below before turning ON the service.');
+      return;
+    }
+    const targetState = !isSmtpOn;
+    setTogglingSmtp(true);
+    setSettingsMsg({ type: '', text: '' });
+    try {
+      const res = await fetch(`${API_BASE}/email/toggle`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`
+        },
+        body: JSON.stringify({ enabled: targetState })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setEmailSettings(prev => ({
+          ...(prev || {}),
+          isEnabled: data.isEnabled
+        }));
+        setSettingsMsg({
+          type: 'success',
+          text: data.isEnabled
+            ? '✅ SMTP Email Service is now turned ON. Outgoing email delivery is active.'
+            : '⏸️ SMTP Email Service is now turned OFF. Outgoing email delivery is paused.'
+        });
+      } else {
+        setSettingsMsg({ type: 'error', text: data.error || 'Failed to toggle SMTP state.' });
+      }
+    } catch (err) {
+      setSettingsMsg({ type: 'error', text: err.message });
+    } finally {
+      setTogglingSmtp(false);
+    }
+  };
+
   // Save email and BCC settings
   const handleSaveEmailSettings = async (e) => {
     if (e) e.preventDefault();
@@ -238,7 +280,8 @@ export default function BirthdayCelebrantsHub({
         port: smtpPortInput.trim(),
         user: smtpUserInput.trim(),
         from: fromInput.trim(),
-        bcc: bccInput.trim()
+        bcc: bccInput.trim(),
+        enabled: emailSettings?.isEnabled !== false
       };
       if (smtpPassInput.trim()) {
         payload.pass = smtpPassInput.trim();
@@ -257,6 +300,7 @@ export default function BirthdayCelebrantsHub({
         setEmailSettings(prev => ({
           ...(prev || {}),
           isConfigured: data.isConfigured,
+          isEnabled: data.isEnabled,
           hasPassword: data.hasPassword,
           host: payload.host,
           port: payload.port,
@@ -1261,32 +1305,112 @@ With warmest regards & best wishes,
           {/* Card 2: Email SMTP Server & BCC Delivery Settings */}
           <div style={{ background: 'var(--color-surface)', border: '1px solid var(--border-color)', borderRadius: 12, padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 4 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, marginBottom: 4 }}>
                 <h3 style={{ margin: 0, fontSize: 15, color: 'var(--color-text-white)', display: 'flex', alignItems: 'center', gap: 8 }}>
                   <Server size={16} color="#38bdf8" /> SMTP Credentials & Delivery Settings
                 </h3>
-                <span style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  padding: '3px 8px',
-                  borderRadius: 12,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  background: emailSettings?.isConfigured ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                  color: emailSettings?.isConfigured ? '#34d399' : '#f87171',
-                  border: `1px solid ${emailSettings?.isConfigured ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`
-                }}>
-                  {emailSettings?.isConfigured ? (
-                    <>
-                      <CheckCircle size={12} /> SMTP Configured
-                    </>
-                  ) : (
-                    <>
-                      <AlertCircle size={12} /> SMTP Missing (Action Required)
-                    </>
-                  )}
-                </span>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  {/* Modern Interactive ON/OFF Switch */}
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      background: 'rgba(255, 255, 255, 0.04)',
+                      padding: '3px 10px',
+                      borderRadius: 20,
+                      border: `1px solid ${isSmtpOn ? 'rgba(16, 185, 129, 0.4)' : 'rgba(148, 163, 184, 0.25)'}`
+                    }}
+                  >
+                    <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                      SMTP Service:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleToggleSmtp}
+                      disabled={togglingSmtp || !emailSettings?.isConfigured}
+                      title={emailSettings?.isConfigured ? `Click to turn SMTP ${isSmtpOn ? 'OFF' : 'ON'}` : 'Configure credentials first'}
+                      style={{
+                        position: 'relative',
+                        width: 44,
+                        height: 22,
+                        borderRadius: 12,
+                        background: isSmtpOn ? '#10b981' : '#475569',
+                        border: 'none',
+                        cursor: emailSettings?.isConfigured ? 'pointer' : 'not-allowed',
+                        opacity: emailSettings?.isConfigured ? 1 : 0.5,
+                        transition: 'all 0.2s ease',
+                        padding: 0,
+                        outline: 'none'
+                      }}
+                    >
+                      <span
+                        style={{
+                          position: 'absolute',
+                          top: 2,
+                          left: isSmtpOn ? 24 : 2,
+                          width: 18,
+                          height: 18,
+                          borderRadius: '50%',
+                          background: '#ffffff',
+                          transition: 'left 0.2s ease',
+                          boxShadow: '0 1px 3px rgba(0,0,0,0.4)'
+                        }}
+                      />
+                    </button>
+                    <span style={{
+                      fontSize: 11,
+                      fontWeight: 800,
+                      color: isSmtpOn ? '#34d399' : '#94a3b8',
+                      minWidth: 26
+                    }}>
+                      {isSmtpOn ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+
+                  {/* Status Badge */}
+                  <span style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: '3px 8px',
+                    borderRadius: 12,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    background: !emailSettings?.isConfigured
+                      ? 'rgba(239, 68, 68, 0.15)'
+                      : isSmtpOn
+                        ? 'rgba(16, 185, 129, 0.15)'
+                        : 'rgba(245, 158, 11, 0.15)',
+                    color: !emailSettings?.isConfigured
+                      ? '#f87171'
+                      : isSmtpOn
+                        ? '#34d399'
+                        : '#fbbf24',
+                    border: `1px solid ${
+                      !emailSettings?.isConfigured
+                        ? 'rgba(239, 68, 68, 0.3)'
+                        : isSmtpOn
+                          ? 'rgba(16, 185, 129, 0.3)'
+                          : 'rgba(245, 158, 11, 0.3)'
+                    }`
+                  }}>
+                    {!emailSettings?.isConfigured ? (
+                      <>
+                        <AlertCircle size={12} /> SMTP Missing
+                      </>
+                    ) : isSmtpOn ? (
+                      <>
+                        <CheckCircle size={12} /> Active & Sending
+                      </>
+                    ) : (
+                      <>
+                        <AlertCircle size={12} /> Paused (OFF)
+                      </>
+                    )}
+                  </span>
+                </div>
               </div>
               <p style={{ margin: 0, fontSize: 12, color: 'var(--color-text-muted)', lineHeight: 1.5 }}>
                 Configure the outgoing mail server, account credentials, and automated BCC monitoring address.
@@ -1304,6 +1428,26 @@ With warmest regards & best wishes,
                 lineHeight: 1.5
               }}>
                 <strong>⚠️ SMTP Credentials Missing:</strong> Please enter your SMTP Username & Password below to enable automated email sending. For Gmail, use an <strong>App Password</strong> (16 characters from Google Account &gt; Security &gt; 2-Step Verification &gt; App Passwords).
+              </div>
+            )}
+
+            {emailSettings?.isConfigured && !isSmtpOn && (
+              <div style={{
+                padding: '10px 14px',
+                borderRadius: 8,
+                fontSize: 12,
+                background: 'rgba(245, 158, 11, 0.12)',
+                color: '#fbbf24',
+                border: '1px solid rgba(245, 158, 11, 0.3)',
+                lineHeight: 1.5,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10
+              }}>
+                <span style={{ fontSize: 18 }}>⏸️</span>
+                <div>
+                  <strong>SMTP Service is Paused (OFF):</strong> Outgoing email delivery is temporarily disabled. The automated 08:00 AM daily birthday scheduler and manual greeting emails will not send. Toggle the switch above to <strong>ON</strong> to resume delivery.
+                </div>
               </div>
             )}
 
@@ -1476,8 +1620,17 @@ With warmest regards & best wishes,
                   type="button"
                   className="btn btn-primary"
                   onClick={handleSendTestEmail}
-                  disabled={sendingTestEmail}
-                  style={{ padding: '8px 14px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}
+                  disabled={sendingTestEmail || !isSmtpOn}
+                  title={isSmtpOn ? 'Send test email' : 'Turn ON SMTP Service above to send test email'}
+                  style={{ 
+                    padding: '8px 14px', 
+                    fontSize: 12, 
+                    display: 'inline-flex', 
+                    alignItems: 'center', 
+                    gap: 6, 
+                    whiteSpace: 'nowrap',
+                    opacity: isSmtpOn ? 1 : 0.6 
+                  }}
                 >
                   <Send size={13} className={sendingTestEmail ? 'spinning' : ''} />
                   {sendingTestEmail ? 'Sending...' : 'Send Test'}
@@ -1491,6 +1644,7 @@ With warmest regards & best wishes,
                 Automated Background Scheduler
               </h4>
               <p style={{ margin: 0, fontSize: 12, color: 'var(--color-text-muted)', lineHeight: 1.5 }}>
+                • Delivery Service: <strong>{isSmtpOn ? '🟢 Active (ON) • Dispatched Daily' : '⏸️ Paused (OFF) • Email sending disabled'}</strong><br />
                 • Cron Schedule: <strong>Daily at 08:00 AM GST</strong> (<code>0 8 * * *</code>)<br />
                 • Automated Duplicate Protection: Records <code>birthday_sent_year = 2026</code> so no member ever receives duplicate wishes.<br />
                 • Automated BCC: <strong>{emailSettings?.bcc || bccInput || 'None'}</strong>

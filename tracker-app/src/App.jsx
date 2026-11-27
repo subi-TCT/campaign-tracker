@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { 
   Users, Mail, Phone, MessageSquare, AlertTriangle, Search, 
   ChevronLeft, ChevronRight, ChevronDown, CheckCircle, Clock, Edit2, 
@@ -146,12 +146,18 @@ export default function App() {
   const [changePasswordLoading, setChangePasswordLoading] = useState(false);
   const [changePasswordMsg, setChangePasswordMsg] = useState({ type: '', text: '' });
 
+  // Auth Config & Google Sign-In States
+  const [authConfig, setAuthConfig] = useState({ googleClientId: '', googleAuthEnabled: false });
+  const [googleAuthLoading, setGoogleAuthLoading] = useState(false);
+
   // User Management Modal States (Admin Only)
   const [showUserManagementModal, setShowUserManagementModal] = useState(false);
   const [systemUsers, setSystemUsers] = useState([]);
-  const [newUserForm, setNewUserForm] = useState({ username: '', password: '', role: 'volunteer', volunteer_name: '' });
+  const [newUserForm, setNewUserForm] = useState({ username: '', password: '', role: 'volunteer', volunteer_name: '', email: '' });
   const [userMgmtLoading, setUserMgmtLoading] = useState(false);
   const [userMgmtMsg, setUserMgmtMsg] = useState({ type: '', text: '' });
+  const [editingUser, setEditingUser] = useState(null);
+  const [editUserLoading, setEditUserLoading] = useState(false);
 
   // Backup Management Modal State (Admin Only)
   const [showBackupModal, setShowBackupModal] = useState(false);
@@ -422,11 +428,102 @@ export default function App() {
     return response;
   };
 
+  // Fetch Auth Configuration (Google Client ID & Auth Features)
+  const fetchAuthConfig = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/auth/config`);
+      if (res.ok) {
+        const config = await res.json();
+        setAuthConfig(config);
+      }
+    } catch (e) {
+      console.warn('Could not load auth config:', e);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAuthConfig();
+  }, [fetchAuthConfig]);
+
+  // Google Sign-In Credential Handler
+  const handleGoogleCredentialResponse = useCallback(async (response) => {
+    if (!response || !response.credential) return;
+    setGoogleAuthLoading(true);
+    setLoginError('');
+    try {
+      const res = await fetch(`${API_BASE}/auth/google`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential: response.credential })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Google authentication failed.');
+      }
+      localStorage.setItem('ias_auth_token', data.token);
+      localStorage.setItem('ias_auth_user', JSON.stringify(data.user));
+      setAuthToken(data.token);
+      setCurrentUser(data.user);
+      setError(null);
+    } catch (err) {
+      setLoginError(err.message);
+    } finally {
+      setGoogleAuthLoading(false);
+    }
+  }, []);
+
+  // Initialize Google Identity Services (GIS) button when Client ID is configured and user is logged out
+  useEffect(() => {
+    if (!authConfig.googleClientId || currentUser) return;
+
+    const scriptId = 'google-identity-services-script';
+    let script = document.getElementById(scriptId);
+
+    const initGsi = () => {
+      if (window.google?.accounts?.id) {
+        try {
+          window.google.accounts.id.initialize({
+            client_id: authConfig.googleClientId,
+            callback: handleGoogleCredentialResponse,
+            auto_select: false,
+            cancel_on_tap_outside: true
+          });
+          const btnElem = document.getElementById('google-signin-btn-container');
+          if (btnElem) {
+            btnElem.innerHTML = '';
+            window.google.accounts.id.renderButton(btnElem, {
+              theme: 'outline',
+              size: 'large',
+              width: '100%',
+              text: 'continue_with',
+              shape: 'rectangular',
+              logo_alignment: 'left'
+            });
+          }
+        } catch (err) {
+          console.warn('Error initializing Google Sign-In:', err);
+        }
+      }
+    };
+
+    if (!script) {
+      script = document.createElement('script');
+      script.id = scriptId;
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = initGsi;
+      document.body.appendChild(script);
+    } else {
+      initGsi();
+    }
+  }, [authConfig.googleClientId, currentUser, handleGoogleCredentialResponse]);
+
   // Login handler
   const handleLogin = async (e) => {
     e.preventDefault();
     if (!loginForm.username || !loginForm.password) {
-      setLoginError('Please enter both username and password.');
+      setLoginError('Please enter both username/email and password.');
       return;
     }
     setLoginLoading(true);
@@ -442,7 +539,7 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Invalid credentials. Please verify username and password.');
+        throw new Error(data.error || 'Invalid credentials. Please verify username/email and password.');
       }
       localStorage.setItem('ias_auth_token', data.token);
       localStorage.setItem('ias_auth_user', JSON.stringify(data.user));
@@ -552,12 +649,43 @@ export default function App() {
         throw new Error(data.error || 'Failed to create user account.');
       }
       setUserMgmtMsg({ type: 'success', text: `User account "${data.username}" created successfully!` });
-      setNewUserForm({ username: '', password: '', role: 'volunteer', volunteer_name: '' });
+      setNewUserForm({ username: '', password: '', role: 'volunteer', volunteer_name: '', email: '' });
       await fetchSystemUsers();
     } catch (err) {
       setUserMgmtMsg({ type: 'error', text: err.message });
     } finally {
       setUserMgmtLoading(false);
+    }
+  };
+
+  // Update user handler (Admin only - Updates role, linked volunteer, Google email, or password)
+  const handleUpdateUser = async (e) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    setEditUserLoading(true);
+    setUserMgmtMsg({ type: '', text: '' });
+    try {
+      const res = await authFetch(`${API_BASE}/users/${editingUser.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          role: editingUser.role,
+          volunteer_name: editingUser.volunteer_name,
+          email: editingUser.email ? editingUser.email.trim() : '',
+          password: editingUser.password || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to update user account.');
+      }
+      setUserMgmtMsg({ type: 'success', text: `User account "${editingUser.username}" updated successfully!` });
+      setEditingUser(null);
+      await fetchSystemUsers();
+    } catch (err) {
+      setUserMgmtMsg({ type: 'error', text: err.message });
+    } finally {
+      setEditUserLoading(false);
     }
   };
 
@@ -2629,15 +2757,38 @@ export default function App() {
             </div>
           )}
 
+          {/* Google One-Click Sign-In Container */}
+          {authConfig.googleAuthEnabled && (
+            <div style={{ marginBottom: 18 }}>
+              <div 
+                id="google-signin-btn-container" 
+                style={{ minHeight: 44, display: 'flex', justifyContent: 'center' }}
+              />
+              {googleAuthLoading && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 8, fontSize: 13, color: '#60a5fa' }}>
+                  <RefreshCw size={14} className="spin" />
+                  <span>Verifying Google account...</span>
+                </div>
+              )}
+              <div style={{ display: 'flex', alignItems: 'center', margin: '16px 0', gap: 10 }}>
+                <div style={{ flex: 1, height: 1, background: 'var(--border-color, rgba(255, 255, 255, 0.1))' }} />
+                <span style={{ fontSize: 11, color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 600 }}>
+                  Or Sign In With Password
+                </span>
+                <div style={{ flex: 1, height: 1, background: 'var(--border-color, rgba(255, 255, 255, 0.1))' }} />
+              </div>
+            </div>
+          )}
+
           <form onSubmit={handleLogin} className="login-form">
             <div className="login-input-group">
-              <label>Username</label>
+              <label>Username or Google Email ID</label>
               <div className="login-input-wrapper">
                 <Lock size={16} className="login-input-icon" />
                 <input
                   type="text"
                   className="login-input"
-                  placeholder="Enter username (e.g. admin)"
+                  placeholder="Enter username or Google email (e.g. subipjacob@gmail.com)"
                   value={loginForm.username}
                   onChange={(e) => setLoginForm({ ...loginForm, username: e.target.value })}
                   autoFocus
@@ -2686,13 +2837,6 @@ export default function App() {
               )}
             </button>
           </form>
-
-          <div className="login-footer-notes">
-            <p className="login-tip">
-              <strong>Default Admin:</strong> <code>admin</code> / <code>admin123</code>
-            </p>
-            <p className="login-tip">Authorized campaign personnel & volunteer callers only.</p>
-          </div>
         </div>
       </div>
     );
@@ -8957,7 +9101,7 @@ export default function App() {
                   </div>
                 )}
 
-                <form onSubmit={handleCreateUser} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, alignItems: 'flex-end' }}>
+                <form onSubmit={handleCreateUser} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 12, alignItems: 'flex-end' }}>
                   <div>
                     <label className="drawer-label">Username *</label>
                     <input
@@ -9010,12 +9154,88 @@ export default function App() {
                   </div>
 
                   <div>
+                    <label className="drawer-label">Google Email ID</label>
+                    <input
+                      type="email"
+                      className="drawer-input"
+                      placeholder="e.g. user@gmail.com"
+                      value={newUserForm.email || ''}
+                      onChange={(e) => setNewUserForm({ ...newUserForm, email: e.target.value })}
+                    />
+                  </div>
+
+                  <div>
                     <button type="submit" className="btn primary" disabled={userMgmtLoading} style={{ width: '100%', height: 42 }}>
                       {userMgmtLoading ? 'Creating...' : '+ Create Account'}
                     </button>
                   </div>
                 </form>
               </div>
+
+              {/* Edit User Account Sub-Card */}
+              {editingUser && (
+                <div style={{ background: 'rgba(99, 102, 241, 0.08)', border: '1px solid rgba(99, 102, 241, 0.3)', borderRadius: 12, padding: 16 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                    <h4 style={{ margin: 0, fontSize: 14, color: '#a5b4fc', fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Edit2 size={16} /> Edit Account: <strong style={{ color: '#fff' }}>{editingUser.username}</strong>
+                    </h4>
+                    <button type="button" className="action-btn" onClick={() => setEditingUser(null)} style={{ fontSize: 11 }}>Cancel</button>
+                  </div>
+                  <form onSubmit={handleUpdateUser} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, alignItems: 'flex-end' }}>
+                    <div>
+                      <label className="drawer-label">Google Email ID</label>
+                      <input
+                        type="email"
+                        className="drawer-input"
+                        placeholder="e.g. user@gmail.com"
+                        value={editingUser.email}
+                        onChange={(e) => setEditingUser({ ...editingUser, email: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="drawer-label">System Role</label>
+                      <select
+                        className="drawer-input"
+                        value={editingUser.role}
+                        onChange={(e) => setEditingUser({ ...editingUser, role: e.target.value })}
+                        disabled={editingUser.id === currentUser?.id}
+                      >
+                        <option value="volunteer">Volunteer (Caller)</option>
+                        <option value="admin">Administrator</option>
+                        <option value="viewer">Viewer (Read-only)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="drawer-label">Linked Volunteer</label>
+                      <select
+                        className="drawer-input"
+                        value={editingUser.volunteer_name}
+                        onChange={(e) => setEditingUser({ ...editingUser, volunteer_name: e.target.value })}
+                      >
+                        <option value="">-- None --</option>
+                        {volunteers.map(v => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="drawer-label">New Password (Optional)</label>
+                      <input
+                        type="password"
+                        className="drawer-input"
+                        placeholder="Leave blank to keep"
+                        value={editingUser.password || ''}
+                        onChange={(e) => setEditingUser({ ...editingUser, password: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <button type="submit" className="btn primary" disabled={editUserLoading} style={{ width: '100%', height: 42 }}>
+                        {editUserLoading ? 'Saving...' : 'Save Changes'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
 
               {/* Existing System Users Table */}
               <div>
@@ -9034,6 +9254,7 @@ export default function App() {
                       <tr>
                         <th>Username</th>
                         <th>Role</th>
+                        <th>Google Email ID</th>
                         <th>Linked Volunteer</th>
                         <th>Created Date</th>
                         <th style={{ textAlign: 'right' }}>Actions</th>
@@ -9054,6 +9275,15 @@ export default function App() {
                               {u.role}
                             </span>
                           </td>
+                          <td>
+                            {u.email ? (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#60a5fa', fontSize: 12, fontWeight: 500 }}>
+                                <Mail size={12} /> {u.email}
+                              </span>
+                            ) : (
+                              <span style={{ color: 'var(--color-text-muted)', fontSize: 11, fontStyle: 'italic' }}>Not linked</span>
+                            )}
+                          </td>
                           <td style={{ color: u.volunteer_name ? 'var(--color-text-primary)' : 'var(--color-text-muted)' }}>
                             {u.volunteer_name || '—'}
                           </td>
@@ -9061,19 +9291,37 @@ export default function App() {
                             {u.created_at ? new Date(u.created_at).toLocaleDateString() : '—'}
                           </td>
                           <td style={{ textAlign: 'right' }}>
-                            {u.id !== currentUser?.id ? (
+                            <div style={{ display: 'inline-flex', gap: 6, justifyContent: 'flex-end' }}>
                               <button
                                 type="button"
                                 className="action-btn"
-                                onClick={() => handleDeleteUser(u.id, u.username)}
-                                style={{ background: 'rgba(239, 68, 68, 0.12)', color: '#f87171', border: '1px solid rgba(239, 68, 68, 0.25)', padding: '4px 8px', borderRadius: 6, fontSize: 11 }}
-                                title="Delete account"
+                                onClick={() => setEditingUser({
+                                  id: u.id,
+                                  username: u.username,
+                                  role: u.role,
+                                  volunteer_name: u.volunteer_name || '',
+                                  email: u.email || '',
+                                  password: ''
+                                })}
+                                style={{ background: 'rgba(99, 102, 241, 0.12)', color: '#818cf8', border: '1px solid rgba(99, 102, 241, 0.25)', padding: '4px 8px', borderRadius: 6, fontSize: 11 }}
+                                title="Edit role, volunteer link, or Google email"
                               >
-                                Delete
+                                Edit
                               </button>
-                            ) : (
-                              <span style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Protected</span>
-                            )}
+                              {u.id !== currentUser?.id ? (
+                                <button
+                                  type="button"
+                                  className="action-btn"
+                                  onClick={() => handleDeleteUser(u.id, u.username)}
+                                  style={{ background: 'rgba(239, 68, 68, 0.12)', color: '#f87171', border: '1px solid rgba(239, 68, 68, 0.25)', padding: '4px 8px', borderRadius: 6, fontSize: 11 }}
+                                  title="Delete account"
+                                >
+                                  Delete
+                                </button>
+                              ) : (
+                                <span style={{ fontSize: 11, color: 'var(--color-text-muted)', padding: '4px 4px' }}>Protected</span>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       ))}
